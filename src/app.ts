@@ -5,6 +5,7 @@ import { paymentMiddleware, type RoutesConfig } from "@x402/express";
 import express from "express";
 import { createTask, ensureReadOnly, isValidator, parseTaskRequest } from "./registry.ts";
 import { localFacilitator } from "./facilitator.ts";
+import { preflight } from "./preflight.ts";
 
 /**
  * The single source of truth for the price. The middleware quotes with it and the handler
@@ -24,6 +25,8 @@ export type Config = {
   payTo: `0x${string}`;
   rpcUrl: string;
   serverKey: `0x${string}`;
+  /** ERC-8004 identity registry, for the agent preflight. */
+  identity?: `0x${string}`;
   facilitatorUrl?: string;
   defaultPrice: string; // atomic units
   maxPrice: string;
@@ -36,12 +39,25 @@ export type Config = {
  * Builds the express app. Kept separate from the entrypoint so the e2e test can start the
  * exact same app the deployment runs.
  */
+const KEY = "__taskId";
+
 export async function buildApp(cfg: Config) {
   const facilitator: FacilitatorClient = cfg.facilitatorUrl
     ? new HTTPFacilitatorClient({ url: cfg.facilitatorUrl })
     : localFacilitator(cfg);
 
   const resourceServer = new x402ResourceServer(facilitator).register(cfg.network, new ExactEvmScheme());
+
+  // The middleware settles after the handler responds, so the settlement tx cannot be in the
+  // body. The handler parks the taskId on the request and the hook joins the two here, which
+  // is what lets a funder reconcile a task with the payment that created it.
+  const settlements = new Map<string, string>();
+  resourceServer.onAfterSettle(async (ctx) => {
+    const req = (ctx.transportContext as { request?: { adapter?: { req?: { [KEY]?: string } } } } | undefined)
+      ?.request?.adapter?.req;
+    const taskId = req?.[KEY];
+    if (taskId && ctx.result.success) settlements.set(taskId, ctx.result.transaction);
+  });
 
   const routes: RoutesConfig = {
     "POST /tasks": {
@@ -107,6 +123,7 @@ export async function buildApp(cfg: Config) {
 
     try {
       const { taskId, tx, amount } = await createTask(cfg, parsed);
+      (req as unknown as { [KEY]?: string })[KEY] = taskId.toString();
       res.json({
         taskId: taskId.toString(),
         tx,
@@ -127,7 +144,43 @@ export async function buildApp(cfg: Config) {
       functionName: "getTask",
       args: [id],
     });
-    res.json(task);
+    res.json({ ...(task as object), settlementTx: settlements.get(req.params.id) ?? null });
+  });
+
+  app.get("/agents/:id/preflight", async (req, res) => {
+    try {
+      res.json(await preflight(cfg, BigInt(req.params.id)));
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // Offchain grounding for the feedback the registry mirrors: the chain only keeps the hash.
+  app.get("/tasks/:id/feedback.json", async (req, res) => {
+    const id = req.params.id;
+    const task = (await ensureReadOnly(cfg).readContract({
+      address: cfg.registry,
+      abi: registryAbi,
+      functionName: "getTask",
+      args: [BigInt(id)],
+    })) as { specHash: string; evidenceHash: string; payee: string; amount: bigint; funder: string; token: string };
+    const settlementTx = settlements.get(id) ?? null;
+    res.json({
+      schema: "x402-grounded-feedback-v0",
+      taskId: id,
+      network: cfg.network,
+      registry: cfg.registry,
+      specHash: task.specHash,
+      evidenceHash: task.evidenceHash,
+      ratee: { agentId: null, note: "read getTask(id).agentId" },
+      tag: "escrow-released",
+      proofOfPayment: settlementTx
+        ? { fromAddress: null, toAddress: task.funder, chainId: Number(cfg.network.split(":")[1]), txHash: settlementTx }
+        : null,
+      payee: task.payee,
+      amount: task.amount.toString(),
+      verifiedAs: "quorum of the task panel released the escrow",
+    });
   });
 
   return app;

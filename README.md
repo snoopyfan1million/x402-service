@@ -24,7 +24,13 @@ Sibling repo: `../participation-registry` (the contract, its CROPS review, its t
   `amount` is in **token base units**: USDC has 6 decimals, so `250000` is 0.25 USDC.
   Answers `200 {taskId, tx, specHash, amount, settlement}`, or `422` with the settlement
   attached when the body is unusable after the money has already arrived.
-- `GET /tasks/:id` — free, reads the task back from the registry.
+- `GET /tasks/:id` — free, reads the task back from the registry and appends
+  `settlementTx` when the payment for it has settled.
+- `GET /tasks/:id/feedback.json` — offchain grounding for the feedback the registry mirrors
+  (tag `escrow-released`, `proofOfPayment`).
+- `GET /agents/:id/preflight` — report, not a gate: registration file parses, back-references
+  the right `agentRegistry` + `agentId`, endpoint answers (`initialize` if MCP), `agentWallet`
+  vs owner. `ok: false` means one of the checklist items failed.
 
 ## The float model, and why
 
@@ -48,6 +54,7 @@ one function, so they cannot disagree.
 | --- | --- |
 | `REGISTRY` | deployed `ParticipationRegistry` |
 | `PAY_TO` | address that receives the USDC (the service wallet) |
+| `IDENTITY` | ERC-8004 identity registry, for the preflight |
 | `SERVER_KEY` | key that submits approve + createTaskERC20 |
 | `RPC_URL` | RPC (default `https://mainnet.base.org`) |
 | `CHAIN_ID` | chain (default `8453`, Base) |

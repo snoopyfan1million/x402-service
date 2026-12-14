@@ -19,7 +19,7 @@ import { buildApp, type Config } from "../src/app.ts";
 
 const CONTRACTS = new URL("../../participation-registry/", import.meta.url).pathname;
 const RPC = "http://127.0.0.1:8545";
-const PORT = 8402;
+const PORT = 8403; // distinct from a running service
 const BASE = `http://127.0.0.1:${PORT}`;
 
 // anvil's published dev keys
@@ -57,6 +57,9 @@ async function main() {
   const registry = await deploy("ParticipationRegistry.sol/ParticipationRegistry.json", [
     identity,
     reputation,
+    privateKeyToAccount(SERVER_KEY).address, // reviewer
+    0n, // value gate off for the payment wiring test
+    "http://127.0.0.1:8402/feedback",
   ]);
 
   await write(registry, "setValidator", [VALIDATOR, true]);
