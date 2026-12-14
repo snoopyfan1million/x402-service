@@ -3,6 +3,7 @@ import type { FacilitatorClient } from "@x402/core/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { paymentMiddleware, type RoutesConfig } from "@x402/express";
 import express from "express";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createTask, ensureReadOnly, isValidator, parseTaskRequest } from "./registry.ts";
 import { localFacilitator } from "./facilitator.ts";
 import { preflight } from "./preflight.ts";
@@ -41,6 +42,9 @@ export type Config = {
  */
 const KEY = "__taskId";
 
+/** viem returns bigints; JSON.stringify does not know them. */
+const bigintReplacer = (_k: string, v: unknown) => (typeof v === "bigint" ? v.toString() : v);
+
 export async function buildApp(cfg: Config) {
   const facilitator: FacilitatorClient = cfg.facilitatorUrl
     ? new HTTPFacilitatorClient({ url: cfg.facilitatorUrl })
@@ -51,12 +55,24 @@ export async function buildApp(cfg: Config) {
   // The middleware settles after the handler responds, so the settlement tx cannot be in the
   // body. The handler parks the taskId on the request and the hook joins the two here, which
   // is what lets a funder reconcile a task with the payment that created it.
-  const settlements = new Map<string, string>();
+  const settlements = new Map<string, { tx: string; payer: string }>();
+  const STORE = process.env.SETTLEMENTS_FILE ?? ".settlements.jsonl";
+  if (existsSync(STORE)) {
+    for (const line of readFileSync(STORE, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line) as { taskId: string; tx: string; payer: string };
+      settlements.set(row.taskId, { tx: row.tx, payer: row.payer });
+    }
+  }
   resourceServer.onAfterSettle(async (ctx) => {
     const req = (ctx.transportContext as { request?: { adapter?: { req?: { [KEY]?: string } } } } | undefined)
       ?.request?.adapter?.req;
     const taskId = req?.[KEY];
-    if (taskId && ctx.result.success) settlements.set(taskId, ctx.result.transaction);
+    if (taskId && ctx.result.success) {
+      const record = { tx: ctx.result.transaction, payer: ctx.result.payer };
+      settlements.set(taskId, record);
+      appendFileSync(STORE, `${JSON.stringify({ taskId, ...record })}\n`);
+    }
   });
 
   const routes: RoutesConfig = {
@@ -144,7 +160,8 @@ export async function buildApp(cfg: Config) {
       functionName: "getTask",
       args: [id],
     });
-    res.json({ ...(task as object), settlementTx: settlements.get(req.params.id) ?? null });
+    const payload = { ...(task as object), settlementTx: settlements.get(req.params.id)?.tx ?? null };
+    res.type("json").send(JSON.stringify(payload, bigintReplacer));
   });
 
   app.get("/agents/:id/preflight", async (req, res) => {
@@ -163,8 +180,8 @@ export async function buildApp(cfg: Config) {
       abi: registryAbi,
       functionName: "getTask",
       args: [BigInt(id)],
-    })) as { specHash: string; evidenceHash: string; payee: string; amount: bigint; funder: string; token: string };
-    const settlementTx = settlements.get(id) ?? null;
+    })) as { agentId: bigint; specHash: string; evidenceHash: string; payee: string; amount: bigint; funder: string; token: string };
+    const settlement = settlements.get(id) ?? null;
     res.json({
       schema: "x402-grounded-feedback-v0",
       taskId: id,
@@ -172,10 +189,10 @@ export async function buildApp(cfg: Config) {
       registry: cfg.registry,
       specHash: task.specHash,
       evidenceHash: task.evidenceHash,
-      ratee: { agentId: null, note: "read getTask(id).agentId" },
+      ratee: { agentId: (task as { agentId?: bigint }).agentId?.toString() ?? null },
       tag: "escrow-released",
-      proofOfPayment: settlementTx
-        ? { fromAddress: null, toAddress: task.funder, chainId: Number(cfg.network.split(":")[1]), txHash: settlementTx }
+      proofOfPayment: settlement
+        ? { fromAddress: settlement.payer, toAddress: task.funder, chainId: Number(cfg.network.split(":")[1]), txHash: settlement.tx }
         : null,
       payee: task.payee,
       amount: task.amount.toString(),
@@ -200,6 +217,7 @@ export const registryAbi = [
           { name: "funder", type: "address" },
           { name: "agentId", type: "uint256" },
           { name: "agentOwner", type: "address" },
+          { name: "payee", type: "address" },
           { name: "token", type: "address" },
           { name: "amount", type: "uint128" },
           { name: "deadline", type: "uint64" },
